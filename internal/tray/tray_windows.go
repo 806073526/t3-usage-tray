@@ -143,7 +143,7 @@ type Tray struct {
 
 func New(callbacks Callbacks) *Tray {
 	if callbacks.Title == "" {
-		callbacks.Title = "T3 用量助手"
+		callbacks.Title = "AI 会话用量助手"
 	}
 	return &Tray{
 		callbacks: callbacks,

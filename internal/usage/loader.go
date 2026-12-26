@@ -33,14 +33,18 @@ type rolloutCacheEntry struct {
 	Models     []string
 	Model      string
 	Provider   string
+	Cwd        string
 	PrevCum    rolloutTokenUsage
 	HasPrev    bool
 }
 
 type Paths struct {
-	UserDataDir   string `json:"userDataDir"`
-	CodexSessions string `json:"codexSessions"`
-	CodexArchived string `json:"codexArchived"`
+	UserDataDir      string   `json:"userDataDir"`
+	CodexSessions    string   `json:"codexSessions"`
+	CodexArchived    string   `json:"codexArchived"`
+	OrcaDataDir      string   `json:"orcaDataDir,omitempty"`
+	GeminiWebMCPFile string   `json:"geminiWebMcpFile,omitempty"`
+	AgyRoots         []string `json:"agyRoots,omitempty"`
 }
 
 type snapshot struct {
@@ -51,8 +55,10 @@ type snapshot struct {
 	// parseCache caches per-file parsed rollout streams keyed by absolute path
 	// and file signature, so unchanged files are never re-parsed and growing
 	// files only need their new tail read.
-	parseCache map[string]*rolloutCacheEntry
-	threads  map[string]*rawThread
+	parseCache  map[string]*rolloutCacheEntry
+	agyLogCache map[string]*agyLogCacheEntry
+	agyDBCache  map[string]*agyDBCacheEntry
+	threads     map[string]*rawThread
 	// parentThreadID -> []rawSubagent
 	childrenByParent map[string][]rawSubagent
 	// childThreadID -> parentThreadID
@@ -63,6 +69,12 @@ type snapshot struct {
 	eventsByNative map[string][]reqEvent
 	// nativeSessionID -> hint label for unlinked sessions
 	nativeLabel map[string]string
+	// nativeSessionID -> cwd captured from rollout session_meta
+	rolloutCwd map[string]string
+	// nativeSessionID -> resolved rollout .jsonl file path (live or archived)
+	rolloutFiles map[string]string
+	// nativeSessionID -> deleted T3 thread title (from statev2 WHERE deleted_at IS NOT NULL)
+	deletedT3ByNative map[string]string
 	// scanEventsOnly preserves the T3 scan-cache event stream before archive merge,
 	// so a query can opt out of archive supplementation without reloading files.
 	scanEventsOnly map[string][]reqEvent
@@ -76,13 +88,18 @@ type snapshot struct {
 }
 
 type Store struct {
-	userDataDir   string
-	codexSessions string
-	codexArchived string
-	mu            sync.RWMutex
-	refreshMu     sync.Mutex
-	snap          *snapshot
-	parseCache    map[string]*rolloutCacheEntry
+	userDataDir      string
+	codexSessions    string
+	codexArchived    string
+	orcaDataDir      string
+	geminiWebMCPFile string
+	agyRoots         []string
+	mu               sync.RWMutex
+	refreshMu        sync.Mutex
+	snap             *snapshot
+	parseCache       map[string]*rolloutCacheEntry
+	agyLogCache      map[string]*agyLogCacheEntry
+	agyDBCache       map[string]*agyDBCacheEntry
 }
 
 func DefaultUserDataDir() string {
@@ -138,11 +155,55 @@ func DefaultConfigFile() string {
 	return filepath.Join(dir, "T3UsageTray", "settings.json")
 }
 
+func DefaultOrcaDataDir() string {
+	if v := strings.TrimSpace(os.Getenv("ORCA_DATA_DIR")); v != "" {
+		return v
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	return filepath.Join(dir, "orca")
+}
+
+func DefaultAgyRoots(userDataDir, orcaDataDir string) []string {
+	var roots []string
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		low := strings.ToLower(clean)
+		if _, ok := seen[low]; !ok {
+			seen[low] = struct{}{}
+			roots = append(roots, clean)
+		}
+	}
+	if strings.TrimSpace(orcaDataDir) != "" {
+		add(filepath.Join(orcaDataDir, "agy-sessions"))
+	}
+	if strings.TrimSpace(userDataDir) != "" {
+		add(filepath.Join(userDataDir, "providers", "antigravity"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".gemini", "antigravity"))
+		add(filepath.Join(home, ".gemini", "antigravity-cli"))
+	}
+	return roots
+}
+
 func DefaultPaths() Paths {
+	userData := DefaultUserDataDir()
+	orcaDir := DefaultOrcaDataDir()
 	return Paths{
-		UserDataDir:   DefaultUserDataDir(),
-		CodexSessions: DefaultCodexSessionsDir(),
-		CodexArchived: DefaultCodexArchivedDir(),
+		UserDataDir:      userData,
+		CodexSessions:    DefaultCodexSessionsDir(),
+		CodexArchived:    DefaultCodexArchivedDir(),
+		OrcaDataDir:      orcaDir,
+		GeminiWebMCPFile: DefaultGeminiWebMCPFile(),
+		AgyRoots:         DefaultAgyRoots(userData, orcaDir),
 	}
 }
 
@@ -151,20 +212,27 @@ func NewStore(userDataDir string) *Store {
 	if strings.TrimSpace(userDataDir) != "" {
 		p.UserDataDir = userDataDir
 		// A custom data directory is isolated: do not silently pull the
-		// current machine's default Codex rollouts into it. The tray app uses
-		// NewStoreWithPaths(DefaultPaths()) and gets those defaults explicitly.
+		// current machine's default Codex/Orca/Agy/GeminiWeb data into it.
 		p.CodexSessions = ""
 		p.CodexArchived = ""
+		p.OrcaDataDir = ""
+		p.GeminiWebMCPFile = ""
+		p.AgyRoots = nil
 	}
 	return NewStoreWithPaths(p)
 }
 
 func NewStoreWithPaths(p Paths) *Store {
 	return &Store{
-		userDataDir:   strings.TrimSpace(p.UserDataDir),
-		codexSessions: strings.TrimSpace(p.CodexSessions),
-		codexArchived: strings.TrimSpace(p.CodexArchived),
-		parseCache:    make(map[string]*rolloutCacheEntry),
+		userDataDir:      strings.TrimSpace(p.UserDataDir),
+		codexSessions:    strings.TrimSpace(p.CodexSessions),
+		codexArchived:    strings.TrimSpace(p.CodexArchived),
+		orcaDataDir:      strings.TrimSpace(p.OrcaDataDir),
+		geminiWebMCPFile: strings.TrimSpace(p.GeminiWebMCPFile),
+		agyRoots:         append([]string(nil), p.AgyRoots...),
+		parseCache:       make(map[string]*rolloutCacheEntry),
+		agyLogCache:      make(map[string]*agyLogCacheEntry),
+		agyDBCache:       make(map[string]*agyDBCacheEntry),
 	}
 }
 
@@ -173,7 +241,28 @@ func (s *Store) UserDataDir() string {
 }
 
 func (s *Store) Paths() Paths {
-	return Paths{UserDataDir: s.userDataDir, CodexSessions: s.codexSessions, CodexArchived: s.codexArchived}
+	return Paths{
+		UserDataDir:      s.userDataDir,
+		CodexSessions:    s.codexSessions,
+		CodexArchived:    s.codexArchived,
+		OrcaDataDir:      s.orcaDataDir,
+		GeminiWebMCPFile: s.geminiWebMCPFile,
+		AgyRoots:         append([]string(nil), s.agyRoots...),
+	}
+}
+
+func (s *Store) effectiveAgyRoots() []string {
+	if len(s.agyRoots) > 0 {
+		return s.agyRoots
+	}
+	var roots []string
+	if s.orcaDataDir != "" {
+		roots = append(roots, filepath.Join(s.orcaDataDir, "agy-sessions"))
+	}
+	if s.userDataDir != "" {
+		roots = append(roots, filepath.Join(s.userDataDir, "providers", "antigravity"))
+	}
+	return roots
 }
 
 // SetPaths updates the directories in place and invalidates the cached
@@ -184,6 +273,9 @@ func (s *Store) SetPaths(p Paths) {
 	s.userDataDir = strings.TrimSpace(p.UserDataDir)
 	s.codexSessions = strings.TrimSpace(p.CodexSessions)
 	s.codexArchived = strings.TrimSpace(p.CodexArchived)
+	s.orcaDataDir = strings.TrimSpace(p.OrcaDataDir)
+	s.geminiWebMCPFile = strings.TrimSpace(p.GeminiWebMCPFile)
+	s.agyRoots = append([]string(nil), p.AgyRoots...)
 	s.snap = nil
 }
 
@@ -216,6 +308,8 @@ func (s *Store) Refresh(force bool) error {
 	s.mu.Lock()
 	s.snap = snap
 	s.parseCache = snap.parseCache
+	s.agyLogCache = snap.agyLogCache
+	s.agyDBCache = snap.agyDBCache
 	s.mu.Unlock()
 	return nil
 }
@@ -224,8 +318,27 @@ func (s *Store) watchedPaths() []string {
 	paths := []string{
 		filepath.Join(s.userDataDir, "statev2.sqlite"),
 		filepath.Join(s.userDataDir, "statev2.sqlite-wal"),
+		filepath.Join(s.userDataDir, "usage-scan-cache-v22.json"),
+		filepath.Join(s.userDataDir, "usage-scan-cache-v22.json.changes"),
 		filepath.Join(s.userDataDir, "usage-scan-cache-v18.json"),
 		filepath.Join(s.userDataDir, "usage-antigravity-cache-v1.json"),
+	}
+	if s.geminiWebMCPFile != "" {
+		paths = append(paths, s.geminiWebMCPFile)
+	}
+	if s.orcaDataDir != "" {
+		paths = append(paths,
+			filepath.Join(s.orcaDataDir, "agent-session-domain.db"),
+			filepath.Join(s.orcaDataDir, "agent-session-domain.db-wal"),
+			filepath.Join(s.orcaDataDir, "orchestration.db"),
+			filepath.Join(s.orcaDataDir, "orchestration.db-wal"),
+			filepath.Join(s.orcaDataDir, "profiles", "local-default", "profile-state.db"),
+		)
+	}
+	agyRoots := s.effectiveAgyRoots()
+	paths = append(paths, collectAgyLogFiles(agyRoots)...)
+	for _, dbp := range collectAgyConversationDBs(agyRoots) {
+		paths = append(paths, dbp, dbp+"-wal")
 	}
 	// Codex archives completed rollouts into archived_sessions; watch that tree
 	// (plus its directory mtime) so a sweep picks them up. The live sessions
@@ -301,15 +414,25 @@ func sameSigs(a, b map[string]fileSig) bool {
 func (s *Store) loadSnapshot(sigs map[string]fileSig) (*snapshot, error) {
 	s.mu.RLock()
 	prevCache := s.parseCache
+	prevAgyLogCache := s.agyLogCache
+	prevAgyDBCache := s.agyDBCache
 	s.mu.RUnlock()
 	if prevCache == nil {
 		prevCache = make(map[string]*rolloutCacheEntry)
+	}
+	if prevAgyLogCache == nil {
+		prevAgyLogCache = make(map[string]*agyLogCacheEntry)
+	}
+	if prevAgyDBCache == nil {
+		prevAgyDBCache = make(map[string]*agyDBCacheEntry)
 	}
 	snap := &snapshot{
 		loadedAt:          time.Now(),
 		sigs:              sigs,
 		paths:             s.Paths(),
 		parseCache:        prevCache,
+		agyLogCache:       prevAgyLogCache,
+		agyDBCache:        prevAgyDBCache,
 		threads:           make(map[string]*rawThread),
 		childrenByParent:  make(map[string][]rawSubagent),
 		parentByChild:     make(map[string]string),
@@ -317,11 +440,16 @@ func (s *Store) loadSnapshot(sigs map[string]fileSig) (*snapshot, error) {
 		eventsByNative:    make(map[string][]reqEvent),
 		scanEventsOnly:    make(map[string][]reqEvent),
 		nativeLabel:       make(map[string]string),
+		rolloutCwd:        make(map[string]string),
+		rolloutFiles:      make(map[string]string),
+		deletedT3ByNative: make(map[string]string),
 		modelFallback:     make(map[string]string),
 		compactByNative:   make(map[string][]int64),
 	}
 	snap.health.DataDirExists = dirExists(s.userDataDir)
-	snap.health.ScanCacheExists = fileExists(filepath.Join(s.userDataDir, "usage-scan-cache-v18.json"))
+	v22Path := filepath.Join(s.userDataDir, "usage-scan-cache-v22.json")
+	v18Path := filepath.Join(s.userDataDir, "usage-scan-cache-v18.json")
+	snap.health.ScanCacheExists = fileExists(v22Path) || fileExists(v18Path)
 	snap.health.AntigravityExists = fileExists(filepath.Join(s.userDataDir, "usage-antigravity-cache-v1.json"))
 	snap.health.ArchiveExists = dirExists(s.codexArchived)
 
@@ -330,21 +458,71 @@ func (s *Store) loadSnapshot(sigs map[string]fileSig) (*snapshot, error) {
 		snap.warnings = append(snap.warnings, fmt.Sprintf("读取 statev2.sqlite 失败: %v", err))
 	}
 
-	scanCachePath := filepath.Join(s.userDataDir, "usage-scan-cache-v18.json")
-	if info, err := os.Stat(scanCachePath); err == nil {
-		snap.health.ScanCacheUpdatedMs = info.ModTime().UnixMilli()
-	}
-	if err := loadScanCache(scanCachePath, snap); err != nil && !os.IsNotExist(err) {
-		snap.warnings = append(snap.warnings, fmt.Sprintf("读取 usage-scan-cache-v18.json 失败: %v", err))
+	if fileExists(v22Path) {
+		if info, err := os.Stat(v22Path); err == nil {
+			snap.health.ScanCacheUpdatedMs = info.ModTime().UnixMilli()
+		}
+		changesPath := v22Path + ".changes"
+		if info, err := os.Stat(changesPath); err == nil && info.ModTime().UnixMilli() > snap.health.ScanCacheUpdatedMs {
+			snap.health.ScanCacheUpdatedMs = info.ModTime().UnixMilli()
+		}
+		if err := loadScanCacheWithChanges(v22Path, changesPath, snap); err != nil && !os.IsNotExist(err) {
+			snap.warnings = append(snap.warnings, fmt.Sprintf("读取 usage-scan-cache-v22.json 失败: %v", err))
+		}
+	} else {
+		if info, err := os.Stat(v18Path); err == nil {
+			snap.health.ScanCacheUpdatedMs = info.ModTime().UnixMilli()
+		}
+		if err := loadScanCache(v18Path, snap); err != nil && !os.IsNotExist(err) {
+			snap.warnings = append(snap.warnings, fmt.Sprintf("读取 usage-scan-cache-v18.json 失败: %v", err))
+		}
 	}
 
 	agyCachePath := filepath.Join(s.userDataDir, "usage-antigravity-cache-v1.json")
-	if err := loadAntigravityCache(agyCachePath, snap); err != nil && !os.IsNotExist(err) {
+	var agyRecords []agyRecord
+	if cacheRecs, err := loadAntigravityCacheRecords(agyCachePath, snap); err != nil && !os.IsNotExist(err) {
 		snap.warnings = append(snap.warnings, fmt.Sprintf("读取 usage-antigravity-cache-v1.json 失败: %v", err))
+	} else {
+		agyRecords = append(agyRecords, cacheRecs...)
 	}
 
-	// Copy the pure T3 scan event streams before archive supplementation so a
-	// query can disable archives and get the original numbers back.
+	agyRoots := s.effectiveAgyRoots()
+	logMeta := scanAgyLogsIncremental(agyRoots, snap.agyLogCache)
+	snap.health.AgyLogFiles = logMeta.LogFiles
+	directRecs, dbCount, agyNewestMs, agyWarns := scanAgyConversationDBs(agyRoots, logMeta, snap.agyDBCache)
+	snap.health.AgyDirectDBs = dbCount
+	snap.health.AgyDirectRecords = len(directRecs)
+	if dbCount > 0 {
+		snap.health.AntigravityExists = true
+	}
+	if agyNewestMs > snap.health.LiveNewestMs {
+		snap.health.LiveNewestMs = agyNewestMs
+	}
+	snap.warnings = append(snap.warnings, agyWarns...)
+	agyRecords = append(agyRecords, directRecs...)
+
+	for _, rec := range mergeAntigravityRecords(agyRecords) {
+		if _, ok := snap.nativeLabel[rec.sessionID]; !ok {
+			if t := strings.TrimSpace(logMeta.Titles[rec.sessionID]); t != "" {
+				snap.nativeLabel[rec.sessionID] = t
+			} else {
+				snap.nativeLabel[rec.sessionID] = "Antigravity " + shortID(rec.sessionID)
+			}
+		}
+		snap.eventsByNative[rec.sessionID] = append(snap.eventsByNative[rec.sessionID], reqEvent{
+			TimestampMs:   rec.timestampMs,
+			Model:         rec.model,
+			Provider:      "antigravity",
+			UncachedInput: rec.uncachedInput,
+			CachedInput:   rec.cachedInput,
+			CacheWrite:    rec.cacheWrite,
+			Output:        rec.output,
+			Reasoning:     rec.reasoning,
+		})
+	}
+
+	// Copy the pure T3 scan + Antigravity event streams before archive
+	// supplementation so a query can disable archives and get the baseline back.
 	for nid, evs := range snap.eventsByNative {
 		snap.scanEventsOnly[nid] = append([]reqEvent(nil), evs...)
 	}
@@ -364,14 +542,25 @@ func (s *Store) loadSnapshot(sigs map[string]fileSig) (*snapshot, error) {
 		snap.warnings = append(snap.warnings, fmt.Sprintf("读取 Codex 活动会话失败: %v", err))
 	}
 
+	// Read-only Orca metadata merge: promote Orca Bot/Worker/Agent sessions
+	// out of [未关联] and assign Evol / selfWork workspaces cleanly.
+	loadOrcaMetadataAndMerge(snap, snap.paths.OrcaDataDir, logMeta)
+
+	// Read-only Gemini Web MCP tool-call estimation JSONL.
+	if err := loadGeminiWebMCPUsage(snap.paths.GeminiWebMCPFile, snap); err != nil {
+		snap.warnings = append(snap.warnings, fmt.Sprintf("读取 Gemini 网页端工具估算日志失败: %v", err))
+	}
+
 	return snap, nil
 }
 
 func (s *Store) dataSources() DataSources {
 	return DataSources{
-		UserDataDir:   s.userDataDir,
-		CodexSessions: s.codexSessions,
-		CodexArchived: s.codexArchived,
+		UserDataDir:      s.userDataDir,
+		CodexSessions:    s.codexSessions,
+		CodexArchived:    s.codexArchived,
+		OrcaDataDir:      s.orcaDataDir,
+		GeminiWebMCPFile: s.geminiWebMCPFile,
 	}
 }
 
@@ -477,6 +666,20 @@ func loadSQLite(dbPath string, snap *snapshot) error {
 	}
 
 	// 4. Load provider_threads -> nativeThreadRef.nativeId
+	deletedTitles := make(map[string]string)
+	if delRows, derr := db.Query(`
+		SELECT thread_id, COALESCE(title, '')
+		FROM orchestration_v2_projection_threads
+		WHERE deleted_at IS NOT NULL
+	`); derr == nil {
+		defer delRows.Close()
+		for delRows.Next() {
+			var dtid, dtitle string
+			if delRows.Scan(&dtid, &dtitle) == nil && dtid != "" {
+				deletedTitles[dtid] = strings.TrimSpace(dtitle)
+			}
+		}
+	}
 	nativeSeen := make(map[string]map[string]struct{})
 	providerThreadToNative := make(map[string]string)
 	if ptRows, err := db.Query(`
@@ -496,6 +699,9 @@ func loadSQLite(dbPath string, snap *snapshot) error {
 			providerThreadToNative[ptID] = nativeID
 			if tid == "" {
 				continue
+			}
+			if dtitle, isDel := deletedTitles[tid]; isDel {
+				snap.deletedT3ByNative[nativeID] = dtitle
 			}
 			t, ok := snap.threads[tid]
 			if !ok {
@@ -690,6 +896,10 @@ type scanCacheFile struct {
 var rolloutSessionRe = regexp.MustCompile(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`)
 
 func loadScanCache(path string, snap *snapshot) error {
+	return loadScanCacheWithChanges(path, "", snap)
+}
+
+func loadScanCacheWithChanges(path, changesPath string, snap *snapshot) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -697,6 +907,28 @@ func loadScanCache(path string, snap *snapshot) error {
 	var doc scanCacheDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return err
+	}
+	if doc.Files == nil {
+		doc.Files = make(map[string]scanCacheFile)
+	}
+	if changesPath != "" {
+		if cf, cerr := os.Open(changesPath); cerr == nil {
+			defer cf.Close()
+			sc := bufio.NewScanner(cf)
+			sc.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
+			for sc.Scan() {
+				line := bytesTrimSpace(sc.Bytes())
+				if len(line) == 0 {
+					continue
+				}
+				var delta scanCacheDoc
+				if json.Unmarshal(line, &delta) == nil && len(delta.Files) > 0 {
+					for k, v := range delta.Files {
+						doc.Files[k] = v
+					}
+				}
+			}
+		}
 	}
 	for filePath, f := range doc.Files {
 		if len(f.R) == 0 {
@@ -791,13 +1023,33 @@ type agyRecord struct {
 }
 
 func loadAntigravityCache(path string, snap *snapshot) error {
-	raw, err := os.ReadFile(path)
+	records, err := loadAntigravityCacheRecords(path, snap)
 	if err != nil {
 		return err
 	}
+	for _, rec := range mergeAntigravityRecords(records) {
+		snap.eventsByNative[rec.sessionID] = append(snap.eventsByNative[rec.sessionID], reqEvent{
+			TimestampMs:   rec.timestampMs,
+			Model:         rec.model,
+			Provider:      "antigravity",
+			UncachedInput: rec.uncachedInput,
+			CachedInput:   rec.cachedInput,
+			CacheWrite:    rec.cacheWrite,
+			Output:        rec.output,
+			Reasoning:     rec.reasoning,
+		})
+	}
+	return nil
+}
+
+func loadAntigravityCacheRecords(path string, snap *snapshot) ([]agyRecord, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
 	var doc agyCacheDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return err
+		return nil, err
 	}
 	stringAt := func(index any) string {
 		i := int(toInt64(index))
@@ -872,20 +1124,7 @@ func loadAntigravityCache(path string, snap *snapshot) error {
 			records = append(records, rec)
 		}
 	}
-
-	for _, rec := range mergeAntigravityRecords(records) {
-		snap.eventsByNative[rec.sessionID] = append(snap.eventsByNative[rec.sessionID], reqEvent{
-			TimestampMs:   rec.timestampMs,
-			Model:         rec.model,
-			Provider:      "antigravity",
-			UncachedInput: rec.uncachedInput,
-			CachedInput:   rec.cachedInput,
-			CacheWrite:    rec.cacheWrite,
-			Output:        rec.output,
-			Reasoning:     rec.reasoning,
-		})
-	}
-	return nil
+	return records, nil
 }
 
 // --- Codex archived/live rollout fallback ---
@@ -1128,6 +1367,7 @@ func parseCodexRolloutCached(path string, cache map[string]*rolloutCacheEntry) (
 	}
 	entry.Model = state.currentModel
 	entry.Provider = state.provider
+	entry.Cwd = state.cwd
 	if state.prevCum != nil {
 		entry.PrevCum = *state.prevCum
 		entry.HasPrev = true
@@ -1224,6 +1464,7 @@ func (e *rolloutCacheEntry) PrevCumPtr() *rolloutTokenUsage {
 type rolloutParseState struct {
 	currentModel string
 	provider     string
+	cwd          string
 	prevCum      *rolloutTokenUsage
 	modelSeen    map[string]struct{}
 	offset       int64
@@ -1238,7 +1479,7 @@ func (st *rolloutParseState) parseReader(reader io.Reader) ([]reqEvent, []string
 		if len(line) == 0 {
 			continue
 		}
-		if !containsAny(line, `"token_count"`, `"turn_context"`, `"model_provider"`, `"thread_settings_applied"`) {
+		if !containsAny(line, `"token_count"`, `"turn_context"`, `"model_provider"`, `"thread_settings_applied"`, `"session_meta"`) {
 			continue
 		}
 		var env rolloutEnvelope
@@ -1249,9 +1490,15 @@ func (st *rolloutParseState) parseReader(reader io.Reader) ([]reqEvent, []string
 		case "session_meta":
 			var meta struct {
 				ModelProvider string `json:"model_provider"`
+				Cwd           string `json:"cwd"`
 			}
-			if json.Unmarshal(env.Payload, &meta) == nil && meta.ModelProvider != "" {
-				st.provider = meta.ModelProvider
+			if json.Unmarshal(env.Payload, &meta) == nil {
+				if meta.ModelProvider != "" {
+					st.provider = meta.ModelProvider
+				}
+				if strings.TrimSpace(meta.Cwd) != "" && st.cwd == "" {
+					st.cwd = strings.TrimSpace(meta.Cwd)
+				}
 			}
 		case "turn_context":
 			var tc rolloutTurnContextPayload
@@ -1404,6 +1651,11 @@ func loadArchivedSessions(snap *snapshot) error {
 			chosenSize[nid] = info.Size()
 		}
 	}
+	for nid, f := range chosen {
+		if snap.rolloutFiles[nid] == "" {
+			snap.rolloutFiles[nid] = f
+		}
+	}
 
 	scanLastMs := make(map[string]int64)
 	scanTotal := make(map[string]int64)
@@ -1440,6 +1692,9 @@ func loadArchivedSessions(snap *snapshot) error {
 		if perr != nil {
 			snap.warnings = append(snap.warnings, fmt.Sprintf("解析归档 rollout 失败 %s: %v", filepath.Base(path), perr))
 			continue
+		}
+		if ce := snap.parseCache[path]; ce != nil && ce.Cwd != "" && snap.rolloutCwd[nid] == "" {
+			snap.rolloutCwd[nid] = ce.Cwd
 		}
 		if len(archiveEvents) == 0 {
 			continue
@@ -1525,6 +1780,11 @@ func loadLiveSessions(snap *snapshot) error {
 			chosenSize[nid] = info.Size()
 		}
 	}
+	for nid, f := range chosen {
+		if snap.rolloutFiles[nid] == "" {
+			snap.rolloutFiles[nid] = f
+		}
+	}
 	ids := make([]string, 0, len(chosen))
 	for nid := range chosen {
 		ids = append(ids, nid)
@@ -1544,6 +1804,9 @@ func loadLiveSessions(snap *snapshot) error {
 		if perr != nil {
 			snap.warnings = append(snap.warnings, fmt.Sprintf("解析活动 rollout 失败 %s: %v", filepath.Base(path), perr))
 			continue
+		}
+		if ce := snap.parseCache[path]; ce != nil && ce.Cwd != "" && snap.rolloutCwd[nid] == "" {
+			snap.rolloutCwd[nid] = ce.Cwd
 		}
 		if len(liveEvents) == 0 {
 			continue
@@ -1756,6 +2019,14 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 	if params.IncludeArchive != nil {
 		includeArchive = *params.IncludeArchive
 	}
+	fullSessionScope := true
+	if params.FullSessionScope != nil {
+		fullSessionScope = *params.FullSessionScope
+	}
+	includeGeminiWebMCP := true
+	if params.IncludeGeminiWebMCP != nil {
+		includeGeminiWebMCP = *params.IncludeGeminiWebMCP
+	}
 	activeEvents := snap.eventsByNative
 	if !includeArchive {
 		activeEvents = snap.scanEventsOnly
@@ -1816,56 +2087,19 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 		}
 	}
 
-	collectEvents := func(nativeIDs []string) ([]reqEvent, int64) {
-		var out []reqEvent
-		var lastMs int64
-		for _, nid := range nativeIDs {
-			for _, ev := range activeEvents[nid] {
-				if ev.TimestampMs < sinceMs || (untilMs > 0 && ev.TimestampMs > untilMs) {
-					continue
-				}
-				if params.Model != "" && ev.Model != params.Model {
-					continue
-				}
-				out = append(out, ev)
-				if ev.TimestampMs > lastMs {
-					lastMs = ev.TimestampMs
-				}
-			}
-		}
-		return out, lastMs
-	}
-
-	buildModelList := func(events []reqEvent) ([]string, []ModelUsage) {
-		byModel := make(map[string]*ModelUsage)
-		for _, ev := range events {
-			m, ok := byModel[ev.Model]
-			if !ok {
-				m = &ModelUsage{Model: ev.Model, Provider: ev.Provider}
-				byModel[ev.Model] = m
-			}
-			m.Stats.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
-		}
-		list := make([]ModelUsage, 0, len(byModel))
-		for _, m := range byModel {
-			list = append(list, *m)
-		}
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].Stats.Total != list[j].Stats.Total {
-				return list[i].Stats.Total > list[j].Stats.Total
-			}
-			return list[i].Model < list[j].Model
-		})
-		names := make([]string, len(list))
-		for i, m := range list {
-			names[i] = m.Model
-		}
-		return names, list
-	}
+	normProjectFilter := normalizeWorkspacePath(params.Project)
+	sourceFilter := strings.ToLower(strings.TrimSpace(params.Source))
 
 	// Build root threads (threads that are NOT a child of another thread)
 	for tid, t := range snap.threads {
 		if _, isChild := snap.parentByChild[tid]; isChild {
+			continue
+		}
+		if t.IsEstimated && !includeGeminiWebMCP {
+			continue
+		}
+		srcKind, srcLabel, canOpen, canPreview, availHint := classifyRawThread(t, snap)
+		if sourceFilter != "" && srcKind != sourceFilter {
 			continue
 		}
 		// A side chat whose parent is missing or deleted still needs to surface
@@ -1874,218 +2108,70 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 		if t.WorkspaceRoot != "" {
 			projectSet[t.WorkspaceRoot] = struct{}{}
 		}
-		if params.Project != "" && !strings.EqualFold(t.WorkspaceRoot, params.Project) {
+		if normProjectFilter != "" && !strings.EqualFold(normalizeWorkspacePath(t.WorkspaceRoot), normProjectFilter) {
 			continue
 		}
 
-		selfEvents, selfLast := collectEvents(t.NativeIDs)
-		var selfStats TokenStats
-		for _, ev := range selfEvents {
-			selfStats.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
-		}
-		selfModels, selfModelStats := buildModelList(selfEvents)
+		var tree assembledThreadTree
+		var fullLifetimePtr *TokenStats
+		var windowPtr *TokenStats
+		var rootMatched bool
 
-		lastActive := selfLast
-		allModelsSet := make(map[string]struct{})
-		for _, m := range selfModels {
-			allModelsSet[m] = struct{}{}
-		}
-
-		// Collect side chats owned by this thread. Each side chat keeps its own
-		// provider threads and may itself own subagents; both roll up here so
-		// nothing is double-counted or silently dropped.
-		type sideEventGroup struct {
-			sideID string
-			events []reqEvent
-		}
-		var sideEventGroups []sideEventGroup
-		var sideUsages []SideChatUsage
-		var sideTotal TokenStats
-		sideVisited := map[string]bool{tid: true}
-		sideQueue := append([]string(nil), snap.sideChatsByParent[tid]...)
-		for len(sideQueue) > 0 {
-			sideID := sideQueue[0]
-			sideQueue = sideQueue[1:]
-			if sideVisited[sideID] {
+		if queryLower != "" && fullSessionScope {
+			tree = assembleThreadTree(tid, t, activeEvents, snap, 0, 0, "")
+			if tree.totalStats.Requests == 0 {
 				continue
 			}
-			sideVisited[sideID] = true
-			st, ok := snap.threads[sideID]
-			if !ok {
+			var matched bool
+			matched, rootMatched = applyQueryHighlight(queryLower, t, &tree)
+			if !matched {
 				continue
 			}
-			sideQueue = append(sideQueue, snap.sideChatsByParent[sideID]...)
-
-			var sideNativeIDs []string
-			sideNativeIDs = append(sideNativeIDs, st.NativeIDs...)
-			var sideTitle = strings.TrimSpace(st.Title)
-			if sideTitle == "" {
-				sideTitle = "侧聊 " + shortID(sideID)
+			fullCopy := tree.totalStats
+			fullLifetimePtr = &fullCopy
+			if sinceMs > 0 || untilMs > 0 {
+				winTree := assembleThreadTree(tid, t, activeEvents, snap, sinceMs, untilMs, "")
+				winCopy := winTree.totalStats
+				windowPtr = &winCopy
 			}
-			sideProvider := st.Provider
-
-			// Nested subagents spawned inside the side chat.
-			innerVisited := map[string]bool{sideID: true}
-			innerQueue := append([]rawSubagent(nil), snap.childrenByParent[sideID]...)
-			for len(innerQueue) > 0 {
-				sub := innerQueue[0]
-				innerQueue = innerQueue[1:]
-				if sub.ChildThreadID == "" || innerVisited[sub.ChildThreadID] {
-					continue
-				}
-				innerVisited[sub.ChildThreadID] = true
-				innerQueue = append(innerQueue, snap.childrenByParent[sub.ChildThreadID]...)
-				if ct := snap.threads[sub.ChildThreadID]; ct != nil {
-					if _, ok := sideChatParent(ct, snap); !ok {
-						sideNativeIDs = append(sideNativeIDs, ct.NativeIDs...)
-					}
-				}
+		} else {
+			tree = assembleThreadTree(tid, t, activeEvents, snap, sinceMs, untilMs, params.Model)
+			if tree.totalStats.Requests == 0 {
+				continue
 			}
-
-			sideEvents, sideLast := collectEvents(sideNativeIDs)
-			var sst TokenStats
-			for _, ev := range sideEvents {
-				sst.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
-			}
-			if sst.Requests == 0 {
-				if params.Model != "" {
-					continue
-				}
-				if selfStats.Requests == 0 {
+			if queryLower != "" {
+				var matched bool
+				matched, rootMatched = applyQueryHighlight(queryLower, t, &tree)
+				if !matched {
 					continue
 				}
 			}
-			sModels, sModelStats := buildModelList(sideEvents)
-			for _, m := range sModels {
-				allModelsSet[m] = struct{}{}
-			}
-			if sideLast > lastActive {
-				lastActive = sideLast
-			}
-			sideTotal.Merge(sst)
-			sideUsages = append(sideUsages, SideChatUsage{
-				Kind:         "side_chat",
-				ThreadID:     sideID,
-				Title:        sideTitle,
-				Provider:     sideProvider,
-				LastActiveMs: sideLast,
-				Models:       sModels,
-				ModelStats:   sModelStats,
-				Stats:        sst,
-			})
-			sideEventGroups = append(sideEventGroups, sideEventGroup{sideID: sideID, events: sideEvents})
-		}
-
-		// Collect subagents (direct + nested if any, with cycle guard)
-		visited := map[string]bool{tid: true}
-		var subQueue []rawSubagent
-		subQueue = append(subQueue, snap.childrenByParent[tid]...)
-
-		type subEventGroup struct {
-			subID  string
-			events []reqEvent
-		}
-		var subEventGroups []subEventGroup
-		var subUsages []SubagentUsage
-		var subTotal TokenStats
-
-		for len(subQueue) > 0 {
-			sub := subQueue[0]
-			subQueue = subQueue[1:]
-			if sub.ChildThreadID != "" {
-				if visited[sub.ChildThreadID] || snap.threads[sub.ChildThreadID] != nil && snap.threads[sub.ChildThreadID].SideChat {
-					continue
-				}
-				visited[sub.ChildThreadID] = true
-				subQueue = append(subQueue, snap.childrenByParent[sub.ChildThreadID]...)
-			}
-			var childNativeIDs []string
-			childTitle := "子任务 " + shortID(sub.SubagentID)
-			if ct, ok := snap.threads[sub.ChildThreadID]; ok {
-				if !sideVisited[sub.ChildThreadID] {
-					childNativeIDs = ct.NativeIDs
-				}
-				if strings.TrimSpace(ct.Title) != "" {
-					childTitle = ct.Title
-				}
-			}
-			subEvents, subLast := collectEvents(childNativeIDs)
-			var st TokenStats
-			for _, ev := range subEvents {
-				st.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
-			}
-			if st.Requests == 0 {
-				// If a model filter is active, hide subagents with 0 matching events
-				if params.Model != "" {
-					continue
-				}
-				// Outside time window and no events: only keep if parent has events in window
-				if selfStats.Requests == 0 {
-					continue
-				}
-			}
-			subModels, subModelStats := buildModelList(subEvents)
-			for _, m := range subModels {
-				allModelsSet[m] = struct{}{}
-			}
-			if subLast > lastActive {
-				lastActive = subLast
-			}
-			subTotal.Merge(st)
-			subUsages = append(subUsages, SubagentUsage{
-				Kind:          "subagent",
-				SubagentID:    sub.SubagentID,
-				ChildThreadID: sub.ChildThreadID,
-				Title:         childTitle,
-				Provider:      sub.Provider,
-				Status:        sub.Status,
-				StartedAt:     sub.StartedAt,
-				CompletedAt:   sub.CompletedAt,
-				LastActiveMs:  subLast,
-				Models:        subModels,
-				ModelStats:    subModelStats,
-				Stats:         st,
-			})
-			subEventGroups = append(subEventGroups, subEventGroup{subID: sub.SubagentID, events: subEvents})
-		}
-
-		var totalStats TokenStats
-		totalStats.Merge(selfStats)
-		totalStats.Merge(sideTotal)
-		totalStats.Merge(subTotal)
-		if totalStats.Requests == 0 {
-			continue
-		}
-
-		// Search query match
-		if queryLower != "" && !matchesQuery(queryLower, t.Title, t.ThreadID, t.WorkspaceRoot, allModelsSet, subUsages, sideUsages) {
-			continue
 		}
 
 		// Record parent self, side chat and subagent events to global model stats after query filter
-		for _, ev := range selfEvents {
+		for _, ev := range tree.selfEvents {
 			recordModel(ev.Model, ev.Provider, t.ThreadID, "self", ev)
 		}
-		for _, grp := range sideEventGroups {
+		for _, grp := range tree.sideEventGroups {
 			for _, ev := range grp.events {
-				recordModel(ev.Model, ev.Provider, grp.sideID, "side", ev)
+				recordModel(ev.Model, ev.Provider, grp.id, "side", ev)
 			}
 		}
-		for _, grp := range subEventGroups {
+		for _, grp := range tree.subEventGroups {
 			for _, ev := range grp.events {
-				recordModel(ev.Model, ev.Provider, grp.subID, "sub", ev)
+				recordModel(ev.Model, ev.Provider, grp.id, "sub", ev)
 			}
 		}
 
-		sort.Slice(sideUsages, func(i, j int) bool {
-			return sideUsages[i].Stats.Total > sideUsages[j].Stats.Total
+		sort.Slice(tree.sideUsages, func(i, j int) bool {
+			return tree.sideUsages[i].Stats.Total > tree.sideUsages[j].Stats.Total
 		})
-		sort.Slice(subUsages, func(i, j int) bool {
-			return subUsages[i].Stats.Total > subUsages[j].Stats.Total
+		sort.Slice(tree.subUsages, func(i, j int) bool {
+			return tree.subUsages[i].Stats.Total > tree.subUsages[j].Stats.Total
 		})
 
-		allModels := make([]string, 0, len(allModelsSet))
-		for m := range allModelsSet {
+		allModels := make([]string, 0, len(tree.allModelsSet))
+		for m := range tree.allModelsSet {
 			allModels = append(allModels, m)
 		}
 		sort.Strings(allModels)
@@ -2099,51 +2185,66 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 		}
 
 		res.Threads = append(res.Threads, ThreadUsage{
-			ThreadID:       t.ThreadID,
-			Title:          title,
-			ProjectID:      t.ProjectID,
-			ProjectTitle:   t.ProjectTitle,
-			WorkspaceRoot:  t.WorkspaceRoot,
-			Provider:       t.Provider,
-			CreatedAt:      t.CreatedAt,
-			UpdatedAt:      t.UpdatedAt,
-			LastActiveMs:   lastActive,
-			IsSideChat:     orphanSideChat,
-			Models:         allModels,
-			SelfModels:     selfModels,
-			SelfModelStats: selfModelStats,
-			SelfStats:      selfStats,
-			SideChatsStats: sideTotal,
-			SubagentsStats: subTotal,
-			TotalStats:     totalStats,
-			SideChats:      sideUsages,
-			Subagents:      subUsages,
+			ThreadID:          t.ThreadID,
+			Title:             title,
+			ProjectID:         t.ProjectID,
+			ProjectTitle:      t.ProjectTitle,
+			WorkspaceRoot:     t.WorkspaceRoot,
+			Provider:          t.Provider,
+			CreatedAt:         t.CreatedAt,
+			UpdatedAt:         t.UpdatedAt,
+			LastActiveMs:      tree.lastActive,
+			IsSideChat:        orphanSideChat,
+			IsOrca:            t.IsOrca,
+			IsEstimated:       t.IsEstimated,
+			SourceKind:        srcKind,
+			SourceLabel:       srcLabel,
+			CanOpen:           canOpen,
+			CanPreview:        canPreview,
+			AvailabilityHint:  availHint,
+			SearchMatched:     rootMatched,
+			Models:            allModels,
+			SelfModels:        tree.selfModels,
+			SelfModelStats:    tree.selfModelStats,
+			SelfStats:         tree.selfStats,
+			SideChatsStats:    tree.sideTotal,
+			SubagentsStats:    tree.subTotal,
+			TotalStats:        tree.totalStats,
+			FullLifetimeStats: fullLifetimePtr,
+			WindowStats:       windowPtr,
+			SideChats:         tree.sideUsages,
+			Subagents:         tree.subUsages,
 		})
-		res.Summary.Merge(totalStats)
+		res.Summary.Merge(tree.totalStats)
 		if orphanSideChat {
 			res.UnlinkedCount++
 		} else {
 			res.LinkedCount++
 		}
-		res.SideChatCount += len(sideUsages)
-		res.SubagentCount += len(subUsages)
+		res.SideChatCount += len(tree.sideUsages)
+		res.SubagentCount += len(tree.subUsages)
 	}
 
 	// Optionally include unlinked sessions (CLI / deleted threads / external sessions)
 	if params.IncludeUnlinked && params.Project == "" {
-		for nid, events := range snap.eventsByNative {
+		for nid, events := range activeEvents {
 			if _, claimed := claimedNative[nid]; claimed {
 				continue
+			}
+			evSince, evUntil, modelFilter := sinceMs, untilMs, params.Model
+			if queryLower != "" && fullSessionScope {
+				evSince, evUntil, modelFilter = 0, 0, ""
 			}
 			var filtered []reqEvent
 			var lastMs int64
 			var st TokenStats
+			var winSt TokenStats
 			provider := ""
 			for _, ev := range events {
-				if ev.TimestampMs < sinceMs || (untilMs > 0 && ev.TimestampMs > untilMs) {
+				if ev.TimestampMs < evSince || (evUntil > 0 && ev.TimestampMs > evUntil) {
 					continue
 				}
-				if params.Model != "" && ev.Model != params.Model {
+				if modelFilter != "" && ev.Model != modelFilter {
 					continue
 				}
 				filtered = append(filtered, ev)
@@ -2153,6 +2254,9 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 				}
 				if provider == "" {
 					provider = ev.Provider
+				}
+				if ev.TimestampMs >= sinceMs && (untilMs <= 0 || ev.TimestampMs <= untilMs) {
+					winSt.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
 				}
 			}
 			if st.Requests == 0 {
@@ -2164,8 +2268,18 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 				mSet[m] = struct{}{}
 			}
 			label := snap.nativeLabel[nid]
+			deletedTitle, wasDeletedT3 := snap.deletedT3ByNative[nid]
+			_, hasRollout := snap.rolloutFiles[nid]
+			srcKind, srcLabel, availHint := classifyUnlinkedNative(provider, wasDeletedT3, hasRollout)
+			if sourceFilter != "" && srcKind != sourceFilter {
+				continue
+			}
 			if label == "" {
-				label = "外部/历史会话 " + shortID(nid)
+				if deletedTitle != "" {
+					label = deletedTitle
+				} else {
+					label = "外部/历史会话 " + shortID(nid)
+				}
 			}
 			if queryLower != "" && !matchesQuery(queryLower, label, nid, "", mSet, nil, nil) {
 				continue
@@ -2173,17 +2287,34 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 			for _, ev := range filtered {
 				recordModel(ev.Model, ev.Provider, nid, "self", ev)
 			}
+			var fullPtr, winPtr *TokenStats
+			if queryLower != "" && fullSessionScope {
+				fc := st
+				fullPtr = &fc
+				if sinceMs > 0 || untilMs > 0 {
+					wc := winSt
+					winPtr = &wc
+				}
+			}
 			res.Threads = append(res.Threads, ThreadUsage{
-				ThreadID:       nid,
-				Title:          "[未关联] " + label,
-				Provider:       provider,
-				LastActiveMs:   lastMs,
-				IsUnlinked:     true,
-				Models:         models,
-				SelfModels:     models,
-				SelfModelStats: modelStats,
-				SelfStats:      st,
-				TotalStats:     st,
+				ThreadID:          nid,
+				Title:             "[未关联] " + label,
+				Provider:          provider,
+				LastActiveMs:      lastMs,
+				IsUnlinked:        true,
+				SourceKind:        srcKind,
+				SourceLabel:       srcLabel,
+				CanOpen:           false,
+				CanPreview:        hasRollout,
+				AvailabilityHint:  availHint,
+				SearchMatched:     queryLower != "",
+				Models:            models,
+				SelfModels:        models,
+				SelfModelStats:    modelStats,
+				SelfStats:         st,
+				TotalStats:        st,
+				FullLifetimeStats: fullPtr,
+				WindowStats:       winPtr,
 			})
 			res.Summary.Merge(st)
 			res.UnlinkedCount++
@@ -2231,6 +2362,295 @@ func (s *Store) Query(params FilterParams, now time.Time) (*DashboardData, error
 	res.Trend = buildTokenTrend(params, sinceMs, untilMs, now, trendEvents)
 
 	return res, nil
+}
+
+type groupedEvents struct {
+	id     string
+	events []reqEvent
+}
+
+type assembledThreadTree struct {
+	selfEvents      []reqEvent
+	selfModels      []string
+	selfModelStats  []ModelUsage
+	selfStats       TokenStats
+	sideEventGroups []groupedEvents
+	sideUsages      []SideChatUsage
+	sideTotal       TokenStats
+	subEventGroups  []groupedEvents
+	subUsages       []SubagentUsage
+	subTotal        TokenStats
+	totalStats      TokenStats
+	allModelsSet    map[string]struct{}
+	lastActive      int64
+}
+
+func buildModelList(events []reqEvent) ([]string, []ModelUsage) {
+	byModel := make(map[string]*ModelUsage)
+	for _, ev := range events {
+		m, ok := byModel[ev.Model]
+		if !ok {
+			m = &ModelUsage{Model: ev.Model, Provider: ev.Provider}
+			byModel[ev.Model] = m
+		}
+		m.Stats.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
+	}
+	list := make([]ModelUsage, 0, len(byModel))
+	for _, m := range byModel {
+		list = append(list, *m)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Stats.Total != list[j].Stats.Total {
+			return list[i].Stats.Total > list[j].Stats.Total
+		}
+		return list[i].Model < list[j].Model
+	})
+	names := make([]string, len(list))
+	for i, m := range list {
+		names[i] = m.Model
+	}
+	return names, list
+}
+
+func collectEventsWindow(nativeIDs []string, activeEvents map[string][]reqEvent, sinceMs, untilMs int64, modelFilter string) ([]reqEvent, int64) {
+	var out []reqEvent
+	var lastMs int64
+	for _, nid := range nativeIDs {
+		for _, ev := range activeEvents[nid] {
+			if ev.TimestampMs < sinceMs || (untilMs > 0 && ev.TimestampMs > untilMs) {
+				continue
+			}
+			if modelFilter != "" && ev.Model != modelFilter {
+				continue
+			}
+			out = append(out, ev)
+			if ev.TimestampMs > lastMs {
+				lastMs = ev.TimestampMs
+			}
+		}
+	}
+	return out, lastMs
+}
+
+func assembleThreadTree(
+	tid string,
+	t *rawThread,
+	activeEvents map[string][]reqEvent,
+	snap *snapshot,
+	sinceMs, untilMs int64,
+	modelFilter string,
+) assembledThreadTree {
+	tree := assembledThreadTree{
+		allModelsSet: make(map[string]struct{}),
+	}
+
+	selfEvents, selfLast := collectEventsWindow(t.NativeIDs, activeEvents, sinceMs, untilMs, modelFilter)
+	tree.selfEvents = selfEvents
+	for _, ev := range selfEvents {
+		tree.selfStats.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
+	}
+	tree.selfModels, tree.selfModelStats = buildModelList(selfEvents)
+	tree.lastActive = selfLast
+	for _, m := range tree.selfModels {
+		tree.allModelsSet[m] = struct{}{}
+	}
+
+	// Collect side chats owned by this thread.
+	sideVisited := map[string]bool{tid: true}
+	sideQueue := append([]string(nil), snap.sideChatsByParent[tid]...)
+	for len(sideQueue) > 0 {
+		sideID := sideQueue[0]
+		sideQueue = sideQueue[1:]
+		if sideVisited[sideID] {
+			continue
+		}
+		sideVisited[sideID] = true
+		st, ok := snap.threads[sideID]
+		if !ok {
+			continue
+		}
+		sideQueue = append(sideQueue, snap.sideChatsByParent[sideID]...)
+
+		var sideNativeIDs []string
+		sideNativeIDs = append(sideNativeIDs, st.NativeIDs...)
+		sideTitle := strings.TrimSpace(st.Title)
+		if sideTitle == "" {
+			sideTitle = "侧聊 " + shortID(sideID)
+		}
+
+		innerVisited := map[string]bool{sideID: true}
+		innerQueue := append([]rawSubagent(nil), snap.childrenByParent[sideID]...)
+		for len(innerQueue) > 0 {
+			sub := innerQueue[0]
+			innerQueue = innerQueue[1:]
+			if sub.ChildThreadID == "" || innerVisited[sub.ChildThreadID] {
+				continue
+			}
+			innerVisited[sub.ChildThreadID] = true
+			innerQueue = append(innerQueue, snap.childrenByParent[sub.ChildThreadID]...)
+			if ct := snap.threads[sub.ChildThreadID]; ct != nil {
+				if _, ok := sideChatParent(ct, snap); !ok {
+					sideNativeIDs = append(sideNativeIDs, ct.NativeIDs...)
+				}
+			}
+		}
+
+		sideEvents, sideLast := collectEventsWindow(sideNativeIDs, activeEvents, sinceMs, untilMs, modelFilter)
+		var sst TokenStats
+		for _, ev := range sideEvents {
+			sst.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
+		}
+		if sst.Requests == 0 {
+			if modelFilter != "" || tree.selfStats.Requests == 0 {
+				continue
+			}
+		}
+		sModels, sModelStats := buildModelList(sideEvents)
+		for _, m := range sModels {
+			tree.allModelsSet[m] = struct{}{}
+		}
+		if sideLast > tree.lastActive {
+			tree.lastActive = sideLast
+		}
+		tree.sideTotal.Merge(sst)
+		_, _, sideCanOpen, sideCanPreview, sideHint := classifyRawThread(st, snap)
+		tree.sideUsages = append(tree.sideUsages, SideChatUsage{
+			Kind:             "side_chat",
+			ThreadID:         sideID,
+			Title:            sideTitle,
+			Provider:         st.Provider,
+			LastActiveMs:     sideLast,
+			CanOpen:          sideCanOpen,
+			CanPreview:       sideCanPreview,
+			AvailabilityHint: sideHint,
+			Models:           sModels,
+			ModelStats:       sModelStats,
+			Stats:            sst,
+		})
+		tree.sideEventGroups = append(tree.sideEventGroups, groupedEvents{id: sideID, events: sideEvents})
+	}
+
+	// Collect subagents (direct + nested if any, with cycle guard).
+	visited := map[string]bool{tid: true}
+	subQueue := append([]rawSubagent(nil), snap.childrenByParent[tid]...)
+	for len(subQueue) > 0 {
+		sub := subQueue[0]
+		subQueue = subQueue[1:]
+		if sub.ChildThreadID != "" {
+			if visited[sub.ChildThreadID] || (snap.threads[sub.ChildThreadID] != nil && snap.threads[sub.ChildThreadID].SideChat) {
+				continue
+			}
+			visited[sub.ChildThreadID] = true
+			subQueue = append(subQueue, snap.childrenByParent[sub.ChildThreadID]...)
+		}
+		var childNativeIDs []string
+		childTitle := "子任务 " + shortID(sub.SubagentID)
+		if ct, ok := snap.threads[sub.ChildThreadID]; ok {
+			if !sideVisited[sub.ChildThreadID] {
+				childNativeIDs = ct.NativeIDs
+			}
+			if strings.TrimSpace(ct.Title) != "" {
+				childTitle = ct.Title
+			}
+		}
+		subEvents, subLast := collectEventsWindow(childNativeIDs, activeEvents, sinceMs, untilMs, modelFilter)
+		var st TokenStats
+		for _, ev := range subEvents {
+			st.Add(ev.UncachedInput, ev.CachedInput, ev.CacheWrite, ev.Output, ev.Reasoning)
+		}
+		if st.Requests == 0 {
+			if modelFilter != "" || tree.selfStats.Requests == 0 {
+				continue
+			}
+		}
+		subModels, subModelStats := buildModelList(subEvents)
+		for _, m := range subModels {
+			tree.allModelsSet[m] = struct{}{}
+		}
+		if subLast > tree.lastActive {
+			tree.lastActive = subLast
+		}
+		tree.subTotal.Merge(st)
+		subCanOpen, subCanPreview, subHint := false, false, "无子会话记录"
+		if ct, ok := snap.threads[sub.ChildThreadID]; ok && ct != nil {
+			_, _, subCanOpen, subCanPreview, subHint = classifyRawThread(ct, snap)
+		}
+		tree.subUsages = append(tree.subUsages, SubagentUsage{
+			Kind:             "subagent",
+			SubagentID:       sub.SubagentID,
+			ChildThreadID:    sub.ChildThreadID,
+			Title:            childTitle,
+			Provider:         sub.Provider,
+			Status:           sub.Status,
+			StartedAt:        sub.StartedAt,
+			CompletedAt:      sub.CompletedAt,
+			LastActiveMs:     subLast,
+			CanOpen:          subCanOpen,
+			CanPreview:       subCanPreview,
+			AvailabilityHint: subHint,
+			Models:           subModels,
+			ModelStats:       subModelStats,
+			Stats:            st,
+		})
+		tree.subEventGroups = append(tree.subEventGroups, groupedEvents{id: sub.SubagentID, events: subEvents})
+	}
+
+	tree.totalStats.Merge(tree.selfStats)
+	tree.totalStats.Merge(tree.sideTotal)
+	tree.totalStats.Merge(tree.subTotal)
+	return tree
+}
+
+func applyQueryHighlight(q string, t *rawThread, tree *assembledThreadTree) (anyMatched bool, rootSelfMatched bool) {
+	if strings.Contains(strings.ToLower(t.Title), q) ||
+		strings.Contains(strings.ToLower(t.ThreadID), q) ||
+		strings.Contains(strings.ToLower(t.WorkspaceRoot), q) ||
+		strings.Contains(strings.ToLower(t.SourceLabel), q) {
+		rootSelfMatched = true
+		anyMatched = true
+	}
+	for _, m := range tree.selfModels {
+		if strings.Contains(strings.ToLower(m), q) {
+			rootSelfMatched = true
+			anyMatched = true
+			break
+		}
+	}
+	for i := range tree.sideUsages {
+		s := &tree.sideUsages[i]
+		hit := strings.Contains(strings.ToLower(s.Title), q) || strings.Contains(strings.ToLower(s.ThreadID), q)
+		if !hit {
+			for _, m := range s.Models {
+				if strings.Contains(strings.ToLower(m), q) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			s.SearchMatched = true
+			anyMatched = true
+		}
+	}
+	for i := range tree.subUsages {
+		s := &tree.subUsages[i]
+		hit := strings.Contains(strings.ToLower(s.Title), q) ||
+			strings.Contains(strings.ToLower(s.ChildThreadID), q) ||
+			strings.Contains(strings.ToLower(s.SubagentID), q)
+		if !hit {
+			for _, m := range s.Models {
+				if strings.Contains(strings.ToLower(m), q) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			s.SearchMatched = true
+			anyMatched = true
+		}
+	}
+	return anyMatched, rootSelfMatched
 }
 
 func matchesQuery(q, title, tid, ws string, models map[string]struct{}, subs []SubagentUsage, sides []SideChatUsage) bool {

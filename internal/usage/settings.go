@@ -11,9 +11,11 @@ import (
 // AppSettings is the persisted user configuration for data directories.
 // Empty values mean "use the built-in default for the current user".
 type AppSettings struct {
-	UserDataDir   string `json:"userDataDir,omitempty"`
-	CodexSessions string `json:"codexSessions,omitempty"`
-	CodexArchived string `json:"codexArchived,omitempty"`
+	UserDataDir      string `json:"userDataDir,omitempty"`
+	CodexSessions    string `json:"codexSessions,omitempty"`
+	CodexArchived    string `json:"codexArchived,omitempty"`
+	OrcaDataDir      string `json:"orcaDataDir,omitempty"`
+	GeminiWebMCPFile string `json:"geminiWebMcpFile,omitempty"`
 	// AlwaysOnTop controls whether the main window stays above other windows.
 	// It defaults to true so the tray panel remains reachable without extra
 	// setup, and can be turned off from the top-right toggle.
@@ -31,6 +33,12 @@ func (a AppSettings) EffectivePaths() Paths {
 	}
 	if strings.TrimSpace(a.CodexArchived) != "" {
 		p.CodexArchived = strings.TrimSpace(a.CodexArchived)
+	}
+	if strings.TrimSpace(a.OrcaDataDir) != "" {
+		p.OrcaDataDir = strings.TrimSpace(a.OrcaDataDir)
+	}
+	if strings.TrimSpace(a.GeminiWebMCPFile) != "" {
+		p.GeminiWebMCPFile = strings.TrimSpace(a.GeminiWebMCPFile)
 	}
 	return p
 }
@@ -66,6 +74,8 @@ func SaveSettings(path string, s AppSettings) error {
 	s.UserDataDir = strings.TrimSpace(s.UserDataDir)
 	s.CodexSessions = strings.TrimSpace(s.CodexSessions)
 	s.CodexArchived = strings.TrimSpace(s.CodexArchived)
+	s.OrcaDataDir = strings.TrimSpace(s.OrcaDataDir)
+	s.GeminiWebMCPFile = strings.TrimSpace(s.GeminiWebMCPFile)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -103,10 +113,12 @@ func ValidatePaths(p Paths) PathValidation {
 		} else {
 			v.Detail["userDataDir"] = "目录存在，但未找到 statev2.sqlite（可能路径不对）"
 		}
-		if fileExists(filepath.Join(p.UserDataDir, "usage-scan-cache-v18.json")) {
+		if fileExists(filepath.Join(p.UserDataDir, "usage-scan-cache-v22.json")) {
+			v.Detail["userDataDir"] += "、usage-scan-cache-v22.json"
+		} else if fileExists(filepath.Join(p.UserDataDir, "usage-scan-cache-v18.json")) {
 			v.Detail["userDataDir"] += "、usage-scan-cache-v18.json"
 		} else {
-			v.Detail["userDataDir"] += "，且未找到 usage-scan-cache-v18.json"
+			v.Detail["userDataDir"] += "，且未找到 usage-scan-cache-v22/v18.json"
 		}
 	}
 	for field, val := range map[string]string{
@@ -120,6 +132,19 @@ func ValidatePaths(p Paths) PathValidation {
 			addErr(field, "目录不存在: "+val)
 		} else {
 			v.Checked[field] = true
+		}
+	}
+	if strings.TrimSpace(p.OrcaDataDir) != "" && dirExists(p.OrcaDataDir) {
+		v.Checked["orcaDataDir"] = true
+	}
+	if strings.TrimSpace(p.GeminiWebMCPFile) != "" {
+		if info, err := os.Stat(p.GeminiWebMCPFile); err == nil && !info.IsDir() {
+			v.Checked["geminiWebMcpFile"] = true
+			v.Detail["geminiWebMcpFile"] = fmt.Sprintf("已找到记录文件 (%d B)", info.Size())
+		} else if info != nil && info.IsDir() {
+			addErr("Gemini 网页端 MCP 记录文件", "不能是目录: "+p.GeminiWebMCPFile)
+		} else {
+			v.Detail["geminiWebMcpFile"] = "尚未生成记录文件（由 local-dev-mcp 自动追加）"
 		}
 	}
 	return v

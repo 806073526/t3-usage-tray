@@ -25,11 +25,16 @@ const (
 	wsOverlappedWindow = 0x00CF0000
 
 	wmDestroy    = 0x0002
+	wmMove       = 0x0003
+	wmSize       = 0x0005
 	wmClose      = 0x0010
 	wmQuit       = 0x0012
 	wmShowWindow = 0x0018
 	wmMoving     = 0x0216
+	wmDpiChanged = 0x02E0
 	wmApp        = 0x8000
+
+	sizeMinimized = 1
 
 	swHide    = 0
 	swShow    = 5
@@ -42,6 +47,7 @@ const (
 	wsExTopmost     = 0x00000008
 	swpNoSize       = 0x0001
 	swpNoMove       = 0x0002
+	swpNoZOrder     = 0x0004
 	swpFrameChanged = 0x0020
 	swpNoActivate   = 0x0010
 	swpShowWindow   = 0x0040
@@ -92,6 +98,40 @@ var (
 type winPoint struct {
 	x int32
 	y int32
+}
+
+type winRect struct {
+	left   int32
+	top    int32
+	right  int32
+	bottom int32
+}
+
+type webViewController interface {
+	HasController() bool
+	Resize()
+	NotifyParentWindowPositionChanged() error
+}
+
+type edgeChromiumAdapter struct {
+	chromium *edge.Chromium
+}
+
+func (a edgeChromiumAdapter) HasController() bool {
+	return a.chromium != nil && a.chromium.GetController() != nil
+}
+
+func (a edgeChromiumAdapter) Resize() {
+	if a.chromium != nil {
+		a.chromium.Resize()
+	}
+}
+
+func (a edgeChromiumAdapter) NotifyParentWindowPositionChanged() error {
+	if a.chromium == nil {
+		return nil
+	}
+	return a.chromium.NotifyParentWindowPositionChanged()
 }
 
 type winMsg struct {
@@ -246,22 +286,84 @@ func nativeWindowProc(hwnd, msg, wp, lp uintptr) uintptr {
 		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wp, lp)
 		return r
 	}
+	var ctrl webViewController
+	if view.chromium != nil {
+		ctrl = edgeChromiumAdapter{chromium: view.chromium}
+	}
+	handled, ret := dispatchNativeWindowMessage(
+		ctrl,
+		hwnd,
+		msg,
+		wp,
+		lp,
+		func(h uintptr, rect winRect) {
+			w := rect.right - rect.left
+			ht := rect.bottom - rect.top
+			procSetWindowPos.Call(h, 0, uintptr(rect.left), uintptr(rect.top), uintptr(w), uintptr(ht), swpNoZOrder|swpNoActivate)
+		},
+		func() { view.hide() },
+		func() {
+			setNativeView(hwnd, nil)
+			procPostQuitMessage.Call(0)
+		},
+	)
+	if handled {
+		return ret
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wp, lp)
+	return r
+}
+
+func dispatchNativeWindowMessage(
+	ctrl webViewController,
+	hwnd, msg, wp, lp uintptr,
+	applySuggestedRect func(hwnd uintptr, rect winRect),
+	onHide func(),
+	onDestroy func(),
+) (handled bool, result uintptr) {
 	switch msg {
+	case wmSize:
+		if wp != sizeMinimized && ctrl != nil && ctrl.HasController() {
+			ctrl.Resize()
+		}
+		return true, 0
+	case wmMove:
+		if ctrl != nil && ctrl.HasController() {
+			_ = ctrl.NotifyParentWindowPositionChanged()
+		}
+		return true, 0
+	case wmMoving:
+		if ctrl != nil && ctrl.HasController() {
+			_ = ctrl.NotifyParentWindowPositionChanged()
+		}
+		return false, 0
+	case wmDpiChanged:
+		if lp != 0 && applySuggestedRect != nil {
+			rect := *(*winRect)(unsafe.Pointer(lp))
+			applySuggestedRect(hwnd, rect)
+		}
+		if ctrl != nil && ctrl.HasController() {
+			ctrl.Resize()
+			_ = ctrl.NotifyParentWindowPositionChanged()
+		}
+		return true, 0
 	case wmClose:
 		// The title-bar close button must hide to the tray, not quit: only the
 		// tray menu's "退出" action destroys the window and exits.
-		view.hide()
-		return 0
+		if onHide != nil {
+			onHide()
+		}
+		return true, 0
 	case wmQuit:
-		return 0
+		return true, 0
 	case wmDestroy:
-		setNativeView(hwnd, nil)
-		procPostQuitMessage.Call(0)
+		if onDestroy != nil {
+			onDestroy()
+		}
+		return true, 0
 	default:
-		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wp, lp)
-		return r
+		return false, 0
 	}
-	return 0
 }
 
 func (v *nativeWebView) syncVisible() {

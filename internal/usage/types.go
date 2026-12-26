@@ -37,79 +37,100 @@ func (s *TokenStats) Merge(other TokenStats) {
 }
 
 type ModelUsage struct {
-	Model        string     `json:"model"`
-	Provider     string     `json:"provider"`
-	Stats        TokenStats `json:"stats"`
-	ThreadCount  int        `json:"threadCount"`
-	SideChatCount int       `json:"sideChatCount"`
-	SubtaskCount int        `json:"subtaskCount"`
+	Model         string     `json:"model"`
+	Provider      string     `json:"provider"`
+	Stats         TokenStats `json:"stats"`
+	ThreadCount   int        `json:"threadCount"`
+	SideChatCount int        `json:"sideChatCount"`
+	SubtaskCount  int        `json:"subtaskCount"`
 }
 
 type SubagentUsage struct {
-	Kind          string       `json:"kind"` // "subagent"
-	SubagentID    string       `json:"subagentId"`
-	ChildThreadID string       `json:"childThreadId"`
-	Title         string       `json:"title"`
-	Provider      string       `json:"provider"`
-	Status        string       `json:"status"`
-	StartedAt     string       `json:"startedAt"`
-	CompletedAt   string       `json:"completedAt"`
-	LastActiveMs  int64        `json:"lastActiveMs"`
-	Models        []string     `json:"models"`
-	ModelStats    []ModelUsage `json:"modelStats"`
-	Stats         TokenStats   `json:"stats"`
+	Kind             string       `json:"kind"` // "subagent"
+	SubagentID       string       `json:"subagentId"`
+	ChildThreadID    string       `json:"childThreadId"`
+	Title            string       `json:"title"`
+	Provider         string       `json:"provider"`
+	Status           string       `json:"status"`
+	StartedAt        string       `json:"startedAt"`
+	CompletedAt      string       `json:"completedAt"`
+	LastActiveMs     int64        `json:"lastActiveMs"`
+	SearchMatched    bool         `json:"searchMatched,omitempty"`
+	CanOpen          bool         `json:"canOpen"`
+	CanPreview       bool         `json:"canPreview"`
+	AvailabilityHint string       `json:"availabilityHint,omitempty"`
+	Models           []string     `json:"models"`
+	ModelStats       []ModelUsage `json:"modelStats"`
+	Stats            TokenStats   `json:"stats"`
 }
 
 // SideChatUsage is a forked side conversation owned by a main thread. It keeps
 // its own provider threads / native sessions, so it is aggregated separately
 // from subagents while still rolling up into the parent thread's totals.
 type SideChatUsage struct {
-	Kind         string       `json:"kind"` // "side_chat"
-	ThreadID     string       `json:"threadId"`
-	Title        string       `json:"title"`
-	Provider     string       `json:"provider"`
-	Orphan       bool         `json:"orphan,omitempty"`
-	LastActiveMs int64        `json:"lastActiveMs"`
-	Models       []string     `json:"models"`
-	ModelStats   []ModelUsage `json:"modelStats"`
-	Stats        TokenStats   `json:"stats"`
+	Kind             string       `json:"kind"` // "side_chat"
+	ThreadID         string       `json:"threadId"`
+	Title            string       `json:"title"`
+	Provider         string       `json:"provider"`
+	Orphan           bool         `json:"orphan,omitempty"`
+	LastActiveMs     int64        `json:"lastActiveMs"`
+	SearchMatched    bool         `json:"searchMatched,omitempty"`
+	CanOpen          bool         `json:"canOpen"`
+	CanPreview       bool         `json:"canPreview"`
+	AvailabilityHint string       `json:"availabilityHint,omitempty"`
+	Models           []string     `json:"models"`
+	ModelStats       []ModelUsage `json:"modelStats"`
+	Stats            TokenStats   `json:"stats"`
 }
 
 type ThreadUsage struct {
-	ThreadID      string          `json:"threadId"`
-	Title         string          `json:"title"`
-	ProjectID     string          `json:"projectId"`
-	ProjectTitle  string          `json:"projectTitle"`
-	WorkspaceRoot string          `json:"workspaceRoot"`
-	Provider      string          `json:"provider"`
-	CreatedAt     string          `json:"createdAt"`
-	UpdatedAt     string          `json:"updatedAt"`
-	LastActiveMs  int64           `json:"lastActiveMs"`
-	IsUnlinked    bool            `json:"isUnlinked,omitempty"`
-	IsSideChat    bool            `json:"isSideChat,omitempty"`
-	Models        []string        `json:"models"`
-	SelfModels    []string        `json:"selfModels"`
-	SelfModelStats []ModelUsage   `json:"selfModelStats"`
-	SelfStats     TokenStats      `json:"selfStats"`
-	SideChatsStats TokenStats     `json:"sideChatsStats"`
-	SubagentsStats TokenStats     `json:"subagentsStats"`
-	TotalStats    TokenStats      `json:"totalStats"`
-	ModelStats    []ModelUsage    `json:"modelStats"`
-	SideChats     []SideChatUsage `json:"sideChats"`
-	Subagents     []SubagentUsage `json:"subagents"`
+	ThreadID          string          `json:"threadId"`
+	Title             string          `json:"title"`
+	ProjectID         string          `json:"projectId"`
+	ProjectTitle      string          `json:"projectTitle"`
+	WorkspaceRoot     string          `json:"workspaceRoot"`
+	Provider          string          `json:"provider"`
+	CreatedAt         string          `json:"createdAt"`
+	UpdatedAt         string          `json:"updatedAt"`
+	LastActiveMs      int64           `json:"lastActiveMs"`
+	IsUnlinked        bool            `json:"isUnlinked,omitempty"`
+	IsSideChat        bool            `json:"isSideChat,omitempty"`
+	IsOrca            bool            `json:"isOrca,omitempty"`
+	IsEstimated       bool            `json:"isEstimated,omitempty"`
+	SourceKind        string          `json:"sourceKind,omitempty"`
+	SourceLabel       string          `json:"sourceLabel,omitempty"`
+	CanOpen           bool            `json:"canOpen"`
+	CanPreview        bool            `json:"canPreview"`
+	AvailabilityHint  string          `json:"availabilityHint,omitempty"`
+	SearchMatched     bool            `json:"searchMatched,omitempty"`
+	Models            []string        `json:"models"`
+	SelfModels        []string        `json:"selfModels"`
+	SelfModelStats    []ModelUsage    `json:"selfModelStats"`
+	SelfStats         TokenStats      `json:"selfStats"`
+	SideChatsStats    TokenStats      `json:"sideChatsStats"`
+	SubagentsStats    TokenStats      `json:"subagentsStats"`
+	TotalStats        TokenStats      `json:"totalStats"`
+	FullLifetimeStats *TokenStats     `json:"fullLifetimeStats,omitempty"`
+	WindowStats       *TokenStats     `json:"windowStats,omitempty"`
+	ModelStats        []ModelUsage    `json:"modelStats"`
+	SideChats         []SideChatUsage `json:"sideChats"`
+	Subagents         []SubagentUsage `json:"subagents"`
 }
 
 type FilterParams struct {
-	Range           string `json:"range"`           // 24h, today, yesterday, 7d, 30d, all, custom
-	SinceMs         int64  `json:"sinceMs"`         // custom range start (inclusive), UTC ms
-	UntilMs         int64  `json:"untilMs"`         // custom range end (inclusive), UTC ms; 0 = now
-	Project         string `json:"project"`         // workspaceRoot or ""
-	Model           string `json:"model"`           // model name or ""
-	Query           string `json:"query"`           // search title/threadId/model
-	SortBy          string `json:"sortBy"`          // total, uncached, output, recent
-	IncludeUnlinked bool   `json:"includeUnlinked"` // include sessions not matched in statev2.sqlite
-	IncludeArchive  *bool  `json:"includeArchive,omitempty"` // nil = default true
-	Granularity     string `json:"granularity,omitempty"`    // "", "auto", "hour", "day"
+	Range               string `json:"range"`                         // 24h, today, yesterday, 7d, 30d, all, custom
+	SinceMs             int64  `json:"sinceMs"`                       // custom range start (inclusive), UTC ms
+	UntilMs             int64  `json:"untilMs"`                       // custom range end (inclusive), UTC ms; 0 = now
+	Project             string `json:"project"`                       // workspaceRoot or ""
+	Source              string `json:"source,omitempty"`              // "", "t3", "orca", "codex", "gemini-web", "other"
+	Model               string `json:"model"`                         // model name or ""
+	Query               string `json:"query"`                         // search title/threadId/model
+	SortBy              string `json:"sortBy"`                        // total, uncached, output, recent
+	IncludeUnlinked     bool   `json:"includeUnlinked"`               // include sessions not matched in statev2.sqlite / Orca
+	IncludeArchive      *bool  `json:"includeArchive,omitempty"`      // nil = default true
+	FullSessionScope    *bool  `json:"fullSessionScope,omitempty"`    // nil = default true
+	IncludeGeminiWebMCP *bool  `json:"includeGeminiWebMcp,omitempty"` // nil = default true
+	Granularity         string `json:"granularity,omitempty"`         // "", "auto", "hour", "day"
 }
 
 type TrendBucket struct {
@@ -128,21 +149,21 @@ type TokenTrend struct {
 }
 
 type DashboardData struct {
-	GeneratedAtMs  int64         `json:"generatedAtMs"`
-	RangeLabel     string        `json:"rangeLabel"`
-	SinceMs        int64         `json:"sinceMs"`
-	UntilMs        int64         `json:"untilMs"`
-	UserDataDir    string        `json:"userDataDir"`
-	Summary        TokenStats    `json:"summary"`
-	Trend          *TokenTrend   `json:"trend,omitempty"`
-	LinkedCount    int           `json:"linkedCount"`
-	SideChatCount  int           `json:"sideChatCount"`
-	SubagentCount  int           `json:"subagentCount"`
-	UnlinkedCount  int           `json:"unlinkedCount"`
-	Projects       []string      `json:"projects"`
-	Models         []ModelUsage  `json:"models"`
-	Threads        []ThreadUsage `json:"threads"`
-	Warnings       []string      `json:"warnings,omitempty"`
+	GeneratedAtMs int64         `json:"generatedAtMs"`
+	RangeLabel    string        `json:"rangeLabel"`
+	SinceMs       int64         `json:"sinceMs"`
+	UntilMs       int64         `json:"untilMs"`
+	UserDataDir   string        `json:"userDataDir"`
+	Summary       TokenStats    `json:"summary"`
+	Trend         *TokenTrend   `json:"trend,omitempty"`
+	LinkedCount   int           `json:"linkedCount"`
+	SideChatCount int           `json:"sideChatCount"`
+	SubagentCount int           `json:"subagentCount"`
+	UnlinkedCount int           `json:"unlinkedCount"`
+	Projects      []string      `json:"projects"`
+	Models        []ModelUsage  `json:"models"`
+	Threads       []ThreadUsage `json:"threads"`
+	Warnings      []string      `json:"warnings,omitempty"`
 	// DataSources lists the resolved directories/files so the UI and tests can
 	// confirm where numbers came from without touching any external state.
 	DataSources DataSources `json:"dataSources"`
@@ -152,10 +173,12 @@ type DashboardData struct {
 }
 
 type DataSources struct {
-	UserDataDir    string `json:"userDataDir"`
-	CodexSessions  string `json:"codexSessions"`
-	CodexArchived  string `json:"codexArchived"`
-	ConfigFile     string `json:"configFile,omitempty"`
+	UserDataDir      string `json:"userDataDir"`
+	CodexSessions    string `json:"codexSessions"`
+	CodexArchived    string `json:"codexArchived"`
+	OrcaDataDir      string `json:"orcaDataDir,omitempty"`
+	GeminiWebMCPFile string `json:"geminiWebMcpFile,omitempty"`
+	ConfigFile       string `json:"configFile,omitempty"`
 }
 
 type DataHealth struct {
@@ -172,11 +195,17 @@ type DataHealth struct {
 	ArchiveNewestMs    int64    `json:"archiveNewestMs"`
 	MissingArchiveRefs int      `json:"missingArchiveRefs"`
 	StaleCacheRefs     int      `json:"staleCacheRefs"`
+	AgyLogFiles        int      `json:"agyLogFiles"`
+	AgyDirectDBs       int      `json:"agyDirectDbs"`
+	AgyDirectRecords   int      `json:"agyDirectRecords"`
+	OrcaSessionsMapped int      `json:"orcaSessionsMapped"`
+	GeminiWebMCPEvents int      `json:"geminiWebMcpEvents"`
+	GeminiWebMCPExists bool     `json:"geminiWebMcpExists"`
 	Warnings           []string `json:"warnings,omitempty"`
-	DataDirExists     bool `json:"dataDirExists"`
-	ScanCacheExists   bool `json:"scanCacheExists"`
-	AntigravityExists bool `json:"antigravityExists"`
-	ArchiveExists     bool `json:"archiveExists"`
+	DataDirExists      bool     `json:"dataDirExists"`
+	ScanCacheExists    bool     `json:"scanCacheExists"`
+	AntigravityExists  bool     `json:"antigravityExists"`
+	ArchiveExists      bool     `json:"archiveExists"`
 }
 
 // Internal raw structures
@@ -203,6 +232,9 @@ type rawThread struct {
 	UpdatedAt     string
 	NativeIDs     []string
 	FallbackModel string
+	IsOrca        bool
+	IsEstimated   bool
+	SourceLabel   string
 	// SideChat lineage (parsed from payload_json)
 	SideChat       bool
 	ParentThreadID string

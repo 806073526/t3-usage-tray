@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -24,7 +25,7 @@ import (
 
 const (
 	appName     = "T3UsageTray"
-	windowTitle = "T3 Code 会话用量助手"
+	windowTitle = "AI 会话用量助手"
 )
 
 type bridgeRequest struct {
@@ -113,6 +114,12 @@ func buildStore(dataDirFlag, configFile string) *usage.Store {
 		}
 		if saved.CodexArchived != "" {
 			paths.CodexArchived = saved.CodexArchived
+		}
+		if saved.OrcaDataDir != "" {
+			paths.OrcaDataDir = saved.OrcaDataDir
+		}
+		if saved.GeminiWebMCPFile != "" {
+			paths.GeminiWebMCPFile = saved.GeminiWebMCPFile
 		}
 	}
 	if strings.TrimSpace(dataDirFlag) != "" {
@@ -214,7 +221,7 @@ func runGUI(store *usage.Store, configFile string, startHidden bool) error {
 		if err != nil {
 			return
 		}
-		tr.SetTooltip(fmt.Sprintf("T3 用量助手 | 今日 %s (%d 会话)", formatTokensShort(data.Summary.Total), data.LinkedCount+data.UnlinkedCount))
+		tr.SetTooltip(fmt.Sprintf("AI 会话用量助手 | 今日 %s (%d 会话)", formatTokensShort(data.Summary.Total), data.LinkedCount+data.UnlinkedCount))
 	}
 
 	var handleMessage func(raw string)
@@ -349,6 +356,43 @@ func runGUI(store *usage.Store, configFile string, startHidden bool) error {
 				} else {
 					resp.Data = map[string]any{"path": path}
 				}
+			case "openSession":
+				var p struct {
+					ThreadID string `json:"threadId"`
+				}
+				if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.ThreadID) == "" {
+					resp.OK = false
+					resp.Error = "缺少会话 ID"
+					break
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				msg, err := store.OpenSession(ctx, p.ThreadID)
+				cancel()
+				if err != nil {
+					resp.OK = false
+					resp.Error = err.Error()
+				} else {
+					resp.Data = map[string]any{"message": msg}
+				}
+			case "previewSession":
+				var p struct {
+					ThreadID string `json:"threadId"`
+					Limit    int    `json:"limit"`
+				}
+				if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.ThreadID) == "" {
+					resp.OK = false
+					resp.Error = "缺少会话 ID"
+					break
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				preview, err := store.PreviewSession(ctx, p.ThreadID, p.Limit)
+				cancel()
+				if err != nil {
+					resp.OK = false
+					resp.Error = err.Error()
+				} else {
+					resp.Data = preview
+				}
 			case "hide":
 				wv.dispatch(func() { wv.hide() })
 			default:
@@ -390,7 +434,7 @@ func runGUI(store *usage.Store, configFile string, startHidden bool) error {
 	}
 
 	tr = tray.New(tray.Callbacks{
-		Title: "T3 用量助手",
+		Title: "AI 会话用量助手",
 		Toggle: func() {
 			wv.dispatch(func() {
 				wv.toggle()
